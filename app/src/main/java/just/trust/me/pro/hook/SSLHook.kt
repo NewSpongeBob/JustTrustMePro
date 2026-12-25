@@ -1,123 +1,81 @@
 package just.trust.me.pro.hook
 
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 import de.robv.android.xposed.XC_MethodHook
-import java.security.SecureRandom
+import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 import just.trust.me.pro.util.SSLUtils
+import java.security.SecureRandom
 import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
 
+/**
+ * JSSE 层（SSLContext / HttpsURLConnection）与 TrustManagerFactory 产出的 TrustManager。
+ */
 class SSLHook : BaseHook() {
     override fun initHook(lpparam: LoadPackageParam) {
-        hookSSLContext(lpparam)
-        hookHttpsURLConnection(lpparam)
-        hookTrustManagerFactory(lpparam)
-    }
+        val cl = lpparam.classLoader
+        val trustAllFactory = SSLUtils.createTrustAllSSLSocketFactory()
+        val trustAllVerifier = SSLUtils.createTrustAllHostnameVerifier()
 
-    private fun hookSSLContext(lpparam: LoadPackageParam) {
         tryHook("SSLContext.init") {
-            XposedHelpers.findAndHookMethod(
-                "javax.net.ssl.SSLContext",
-                lpparam.classLoader,
+            val cls = SSLContext::class.java
+            val m = cls.getDeclaredMethod(
                 "init",
                 Array<javax.net.ssl.KeyManager>::class.java,
-                Array<javax.net.ssl.TrustManager>::class.java,
-                SecureRandom::class.java,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val emptyTrust = arrayOf(SSLUtils.createTrustAll())
-                        param.args[1] = emptyTrust
-                    }
+                Array<TrustManager>::class.java,
+                SecureRandom::class.java
+            )
+            hookOnce(m, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    param.args[1] = arrayOf(SSLUtils.createTrustAll())
                 }
-            )
-        }
-    }
-
-    private fun hookHttpsURLConnection(lpparam: LoadPackageParam) {
-        tryHook("HttpsURLConnection.setDefaultHostnameVerifier") {
-            XposedHelpers.findAndHookMethod(
-                "javax.net.ssl.HttpsURLConnection",
-                lpparam.classLoader,
-                "setDefaultHostnameVerifier",
-                HostnameVerifier::class.java,
-                returnConstant(null)
-            )
+            })
         }
 
-        tryHook("HttpsURLConnection.setSSLSocketFactory") {
-            XposedHelpers.findAndHookMethod(
-                "javax.net.ssl.HttpsURLConnection",
-                lpparam.classLoader,
-                "setSSLSocketFactory",
-                SSLSocketFactory::class.java,
-                object : XC_MethodHook() {
+        tryHook("HttpsURLConnection") {
+            val cls = findClassOrNull("javax.net.ssl.HttpsURLConnection", cl) ?: return@tryHook
+            cls.declaredMethods.filter { it.name == "setHostnameVerifier" && it.parameterTypes.size == 1 }.forEach { m ->
+                hookOnce(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        param.args[0] = SSLUtils.createTrustAllSSLSocketFactory()
+                        param.args[0] = trustAllVerifier
                     }
-                }
-            )
-        }
-
-        tryHook("HttpsURLConnection.setHostnameVerifier") {
-            XposedHelpers.findAndHookMethod(
-                "javax.net.ssl.HttpsURLConnection",
-                lpparam.classLoader,
-                "setHostnameVerifier",
-                HostnameVerifier::class.java,
-                object : XC_MethodHook() {
+                })
+            }
+            cls.declaredMethods.filter { it.name == "setDefaultHostnameVerifier" && it.parameterTypes.size == 1 }.forEach { m ->
+                hookOnce(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        param.args[0] = SSLUtils.createTrustAllHostnameVerifier()
+                        param.args[0] = trustAllVerifier
                     }
-                }
-            )
-        }
-    }
-
-    private fun hookTrustManagerFactory(lpparam: LoadPackageParam) {
-        tryHook("TrustManagerFactory.getTrustManagers") {
-            XposedHelpers.findAndHookMethod(
-                "javax.net.ssl.TrustManagerFactory",
-                lpparam.classLoader,
-                "getTrustManagers",
-                object : XC_MethodHook() {
+                })
+            }
+            cls.declaredMethods.filter { (it.name == "getHostnameVerifier" || it.name == "getDefaultHostnameVerifier") && it.returnType == HostnameVerifier::class.java }.forEach { m ->
+                hookOnce(m, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val result = param.result as? Array<*>
-                        result?.forEach { manager ->
-                            if (manager is javax.net.ssl.X509TrustManager) {
-                                hookRootTrustManager(manager.javaClass)
+                        param.result = trustAllVerifier
+                    }
+                })
+            }
+            cls.declaredMethods.filter { (it.name == "setSSLSocketFactory" || it.name == "setDefaultSSLSocketFactory") && it.parameterTypes.size == 1 }.forEach { m ->
+                hookOnce(m, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        param.args[0] = trustAllFactory
+                    }
+                })
+            }
+        }
+
+        tryHook("TrustManagerFactory.getTrustManagers") {
+            val tmf = Class.forName("javax.net.ssl.TrustManagerFactory", false, cl)
+            tmf.declaredMethods.filter { it.name == "getTrustManagers" && it.parameterTypes.isEmpty() }.forEach { m ->
+                hookOnce(m, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        (param.result as? Array<*>)?.forEach { tm ->
+                            if (tm is javax.net.ssl.X509TrustManager) {
+                                hookTrustMethods(tm.javaClass, setOf("checkServerTrusted", "checkClientTrusted"), tm.javaClass.simpleName)
                             }
                         }
                     }
-                }
-            )
-        }
-    }
-
-    private fun hookRootTrustManager(clazz: Class<*>) {
-        try {
-            val methodNames = setOf("checkServerTrusted", "checkClientTrusted")
-            clazz.declaredMethods
-                .filter { it.name in methodNames && !it.isSynthetic }
-                .forEach { method ->
-                    try {
-                        XposedHelpers.findAndHookMethod(
-                            clazz,
-                            method.name,
-                            *method.parameterTypes,
-                            trustBypassReplacement()
-                        )
-                    } catch (_: Throwable) {
-                    }
-                }
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun returnConstant(value: Any?): XC_MethodHook {
-        return object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                param.result = value
+                })
             }
         }
     }

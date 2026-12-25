@@ -1,104 +1,27 @@
 package just.trust.me.pro.hook
 
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 import de.robv.android.xposed.XC_MethodReplacement
-import java.net.Socket
-import java.security.cert.X509Certificate
-import javax.net.ssl.SSLEngine
+import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 
+/**
+ * android.security.net.config.NetworkSecurityTrustManager（Android 14+ 的 networkSecurityConfig 实现）。
+ */
 class NetworkSecurityHook : BaseHook() {
     override fun initHook(lpparam: LoadPackageParam) {
-        if (!isClassExists("android.security.net.config.NetworkSecurityTrustManager", lpparam)) {
-            return
-        }
+        val clazz = findClassOrNull("android.security.net.config.NetworkSecurityTrustManager", lpparam.classLoader)
+            ?: return
 
-        hookNetworkSecurityTrustManager(lpparam)
-    }
-
-    private fun hookNetworkSecurityTrustManager(lpparam: LoadPackageParam) {
-        // Hook checkServerTrusted methods
-        tryHook("NetworkSecurityTrustManager.checkServerTrusted(X509Certificate[], String)") {
-            XposedHelpers.findAndHookMethod(
-                "android.security.net.config.NetworkSecurityTrustManager",
-                lpparam.classLoader,
-                "checkServerTrusted",
-                Array<X509Certificate>::class.java,
-                String::class.java,
-                XC_MethodReplacement.DO_NOTHING
+        tryHook("NetworkSecurityTrustManager") {
+            hookTrustMethods(
+                clazz,
+                setOf("checkServerTrusted", "checkClientTrusted"),
+                "NetworkSecurityTrustManager"
             )
-        }
-
-        tryHook("NetworkSecurityTrustManager.checkServerTrusted(X509Certificate[], String, Socket)") {
-            XposedHelpers.findAndHookMethod(
-                "android.security.net.config.NetworkSecurityTrustManager",
-                lpparam.classLoader,
-                "checkServerTrusted",
-                Array<X509Certificate>::class.java,
-                String::class.java,
-                Socket::class.java,
-                XC_MethodReplacement.DO_NOTHING
-            )
-        }
-
-        tryHook("NetworkSecurityTrustManager.checkServerTrusted(X509Certificate[], String, SSLEngine)") {
-            XposedHelpers.findAndHookMethod(
-                "android.security.net.config.NetworkSecurityTrustManager",
-                lpparam.classLoader,
-                "checkServerTrusted",
-                Array<X509Certificate>::class.java,
-                String::class.java,
-                SSLEngine::class.java,
-                XC_MethodReplacement.DO_NOTHING
-            )
-        }
-
-        tryHook("NetworkSecurityTrustManager.checkServerTrusted(X509Certificate[], String, String)") {
-            XposedHelpers.findAndHookMethod(
-                "android.security.net.config.NetworkSecurityTrustManager",
-                lpparam.classLoader,
-                "checkServerTrusted",
-                Array<X509Certificate>::class.java,
-                String::class.java,
-                String::class.java,
-                trustBypassReplacement()
-            )
-        }
-
-        // Hook checkClientTrusted methods
-        tryHook("NetworkSecurityTrustManager.checkClientTrusted(X509Certificate[], String, Socket)") {
-            XposedHelpers.findAndHookMethod(
-                "android.security.net.config.NetworkSecurityTrustManager",
-                lpparam.classLoader,
-                "checkClientTrusted",
-                Array<X509Certificate>::class.java,
-                String::class.java,
-                Socket::class.java,
-                XC_MethodReplacement.DO_NOTHING
-            )
-        }
-
-        tryHook("NetworkSecurityTrustManager.checkClientTrusted(X509Certificate[], String, SSLEngine)") {
-            XposedHelpers.findAndHookMethod(
-                "android.security.net.config.NetworkSecurityTrustManager",
-                lpparam.classLoader,
-                "checkClientTrusted",
-                Array<X509Certificate>::class.java,
-                String::class.java,
-                SSLEngine::class.java,
-                XC_MethodReplacement.DO_NOTHING
-            )
-        }
-
-        // Hook checkPins method
-        tryHook("NetworkSecurityTrustManager.checkPins") {
-            XposedHelpers.findAndHookMethod(
-                "android.security.net.config.NetworkSecurityTrustManager",
-                lpparam.classLoader,
-                "checkPins",
-                List::class.java,
-                XC_MethodReplacement.DO_NOTHING
-            )
+            clazz.declaredMethods
+                .filter { it.name == "checkPins" && it.returnType == Void.TYPE }
+                .forEach { method ->
+                    hookOnce(method, XC_MethodReplacement.DO_NOTHING)
+                }
         }
     }
 }

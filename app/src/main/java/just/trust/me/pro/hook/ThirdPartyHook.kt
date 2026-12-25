@@ -1,97 +1,67 @@
 package just.trust.me.pro.hook
 
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
-import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XC_MethodReplacement
+import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 import just.trust.me.pro.util.SSLUtils
 import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
+import javax.net.ssl.SSLSocketFactory
 
+/**
+ * 常见第三方网络/Hostname 校验库的兜底 hook（支持延迟类加载触发）。
+ */
 class ThirdPartyHook : BaseHook() {
     override fun initHook(lpparam: LoadPackageParam) {
-        hookX509TrustManagerExtensions(lpparam)
-        hookXUtils(lpparam)
-        hookHttpClientAndroidLib(lpparam)
+        for (name in TARGET_CLASSES) {
+            findClassOrNull(name, lpparam.classLoader)?.let { hookClassByName(name, it) }
+        }
     }
 
-    private fun hookX509TrustManagerExtensions(lpparam: LoadPackageParam) {
-        if (!isClassExists("android.net.http.X509TrustManagerExtensions", lpparam)) {
-            return
+    fun hookClassByName(className: String, clazz: Class<*>): Boolean {
+        return when (className) {
+            "org.xutils.http.RequestParams" -> hookXUtils(clazz)
+            "ch.boye.httpclientandroidlib.conn.ssl.AbstractVerifier" -> hookHttpClientAndroidLib(clazz)
+            else -> false
         }
-
-        val clazz = lpparam.classLoader.loadClass("android.net.http.X509TrustManagerExtensions")
-        clazz.declaredMethods
-            .filter { it.name == "checkServerTrusted" && !it.isSynthetic }
-            .forEach { method ->
-                tryHook("X509TrustManagerExtensions.checkServerTrusted(${method.parameterTypes.size})") {
-                    XposedHelpers.findAndHookMethod(
-                        clazz,
-                        method.name,
-                        *method.parameterTypes,
-                        trustBypassReplacement()
-                    )
-                }
-            }
     }
 
-    private fun hookXUtils(lpparam: LoadPackageParam) {
-        if (!isClassExists("org.xutils.http.RequestParams", lpparam)) {
-            return
-        }
-
-        tryHook("XUtils RequestParams.setSslSocketFactory") {
-            XposedHelpers.findAndHookMethod(
-                "org.xutils.http.RequestParams",
-                lpparam.classLoader,
-                "setSslSocketFactory",
-                javax.net.ssl.SSLSocketFactory::class.java,
-                object : XC_MethodHook() {
+    private fun hookXUtils(clazz: Class<*>): Boolean {
+        var count = 0
+        for (m in clazz.declaredMethods) {
+            if (m.name == "setSslSocketFactory" && m.parameterTypes.contentEquals(arrayOf(SSLSocketFactory::class.java))) {
+                val ok = hookOnce(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        val sslContext = SSLContext.getInstance("TLS")
-                        sslContext.init(
-                            null,
-                            arrayOf<TrustManager>(SSLUtils.createTrustAll()),
-                            null
-                        )
-                        param.args[0] = sslContext.socketFactory
+                        param.args[0] = SSLUtils.createTrustAllSSLSocketFactory()
                     }
-                }
-            )
-        }
-
-        tryHook("XUtils RequestParams.setHostnameVerifier") {
-            XposedHelpers.findAndHookMethod(
-                "org.xutils.http.RequestParams",
-                lpparam.classLoader,
-                "setHostnameVerifier",
-                HostnameVerifier::class.java,
-                object : XC_MethodHook() {
+                }) || HookRegistry.isHooked(m)
+                if (ok) count++
+            }
+            if (m.name == "setHostnameVerifier" && m.parameterTypes.contentEquals(arrayOf(HostnameVerifier::class.java))) {
+                val ok = hookOnce(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         param.args[0] = SSLUtils.createTrustAllHostnameVerifier()
                     }
-                }
-            )
+                }) || HookRegistry.isHooked(m)
+                if (ok) count++
+            }
         }
+        return count > 0
     }
 
-    private fun hookHttpClientAndroidLib(lpparam: LoadPackageParam) {
-        if (!isClassExists("ch.boye.httpclientandroidlib.conn.ssl.AbstractVerifier", lpparam)) {
-            return
+    private fun hookHttpClientAndroidLib(clazz: Class<*>): Boolean {
+        var count = 0
+        for (m in clazz.declaredMethods) {
+            if (m.name == "verify" && m.returnType == Void.TYPE) {
+                if (hookOnce(m, XC_MethodReplacement.DO_NOTHING) || HookRegistry.isHooked(m)) count++
+            }
         }
+        return count > 0
+    }
 
-        tryHook("HttpClientAndroidLib AbstractVerifier.verify") {
-            XposedHelpers.findAndHookMethod(
-                "ch.boye.httpclientandroidlib.conn.ssl.AbstractVerifier",
-                lpparam.classLoader,
-                "verify",
-                String::class.java,
-                Array<String>::class.java,
-                Array<String>::class.java,
-                Boolean::class.javaPrimitiveType,
-                XC_MethodReplacement.DO_NOTHING
-            )
-        }
+    companion object {
+        val TARGET_CLASSES = setOf(
+            "org.xutils.http.RequestParams",
+            "ch.boye.httpclientandroidlib.conn.ssl.AbstractVerifier"
+        )
     }
 }

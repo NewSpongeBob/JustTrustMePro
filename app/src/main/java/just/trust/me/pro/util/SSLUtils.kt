@@ -1,283 +1,159 @@
 package just.trust.me.pro.util
 
 import android.annotation.SuppressLint
-import android.os.Build
-import androidx.annotation.RequiresApi
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.security.SecureRandom
+import java.security.cert.Certificate
 import java.security.cert.X509Certificate
+import java.util.ArrayList
+import java.util.Arrays
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 
 object SSLUtils {
-    fun certsToList(certsArg: Any?): java.util.ArrayList<X509Certificate> {
+    fun certsToList(certsArg: Any?): ArrayList<X509Certificate> {
         return when (certsArg) {
-            is Array<*> -> java.util.ArrayList(certsArg.filterIsInstance<X509Certificate>())
-            is Collection<*> -> java.util.ArrayList(certsArg.filterIsInstance<X509Certificate>())
-            else -> java.util.ArrayList()
+            is Array<*> -> ArrayList(certsArg.filterIsInstance<X509Certificate>())
+            is Collection<*> -> ArrayList(certsArg.filterIsInstance<X509Certificate>())
+            else -> ArrayList()
         }
     }
 
-    // WebView expects List, not X509Certificate[]. Empty chain is a hard failure on new Chromium.
-    fun bypassTrustCheckResult(returnType: Class<*>, certsArg: Any?): Any? {
-        if (returnType == Void.TYPE) {
-            return null
+    /**
+     * 从方法实参中提取证书链参数（支持首参非证书的签名，如 Conscrypt 部分内部方法）。
+     */
+    fun findCertChain(args: Array<out Any?>): Any? {
+        // 优先匹配 Certificate[] 或 X509Certificate[]（空数组也能凭组件类型识别）
+        for (arg in args) {
+            if (arg != null && arg.javaClass.isArray) {
+                val comp = arg.javaClass.componentType
+                if (comp != null && Certificate::class.java.isAssignableFrom(comp)) {
+                    return arg
+                }
+            }
         }
-        val certs = certsToList(certsArg)
-        if (MutableList::class.java.isAssignableFrom(returnType) ||
-            List::class.java.isAssignableFrom(returnType)
-        ) {
-            return certs
-        }
-        if (returnType.isArray) {
-            val component = returnType.componentType
-            if (component == X509Certificate::class.java ||
-                component == java.security.cert.Certificate::class.java ||
-                component == Any::class.java
-            ) {
-                return certs.toTypedArray()
+        for (arg in args) {
+            if (arg is Collection<*> && (arg.isEmpty() || arg.first() is Certificate)) {
+                return arg
             }
         }
         return null
     }
 
-    @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
-    fun createTrustAll(): X509TrustManager = object : X509TrustManager {
-        @SuppressLint("TrustAllX509TrustManager")
-        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+    private fun hasCertChainParam(parameterTypes: Array<Class<*>>): Boolean {
+        for (type in parameterTypes) {
+            if (type.isArray && Certificate::class.java.isAssignableFrom(type.componentType)) {
+                return true
+            }
+            if (Collection::class.java.isAssignableFrom(type)) {
+                return true
+            }
         }
-
-        @SuppressLint("TrustAllX509TrustManager")
-        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
-        }
-
-        override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-
-        @Suppress("unused", "UNUSED_PARAMETER")
-        fun checkServerTrusted(
-            chain: Array<X509Certificate>,
-            authType: String,
-            host: String
-        ): MutableList<X509Certificate> = certsToList(chain)
-
-        @Suppress("unused", "UNUSED_PARAMETER")
-        fun checkClientTrusted(
-            chain: Array<X509Certificate>,
-            authType: String,
-            host: String
-        ): MutableList<X509Certificate> = certsToList(chain)
+        return false
     }
 
-    fun createTrustAllHostnameVerifier(): HostnameVerifier {
-        return HostnameVerifier { _, _ -> true }
+    /**
+     * 判断一个证书信任校验方法是否适合替换为 trust-bypass：
+     * - 非 native / 非 abstract / 非 synthetic
+     * - 参数中包含证书数组（避免误伤 getTrustedChainForServer 等不接收证书链的方法）
+     * - 返回类型为 void、List 或可兼容的证书数组（避免返回 null 导致 boolean 等方法拆箱 NPE）
+     */
+    fun isSupportedTrustMethod(method: Method): Boolean {
+        val mod = method.modifiers
+        if (Modifier.isAbstract(mod) || Modifier.isNative(mod) || method.isSynthetic) return false
+        if (!hasCertChainParam(method.parameterTypes)) return false
+        val rt = method.returnType
+        if (rt == Void.TYPE || isListReturnType(rt)) return true
+        if (rt.isArray && Certificate::class.java.isAssignableFrom(rt.componentType)) return true
+        return false
     }
+
+    // 返回类型必须是 List 的子类型且能接收 ArrayList（排除 Iterable/Serializable 超类型和 LinkedList 等具体实现类）
+    private fun isListReturnType(rt: Class<*>): Boolean {
+        return List::class.java.isAssignableFrom(rt) && rt.isAssignableFrom(ArrayList::class.java)
+    }
+
+    /**
+     * 生成与目标方法返回类型匹配的信任通过结果。
+     * WebView/Chromium 的 JNI 层要求返回 java.util.List 且链内容非空时原样保留。
+     */
+    fun bypassTrustCheckResult(returnType: Class<*>, certsArg: Any?): Any? {
+        if (returnType == Void.TYPE) {
+            return null
+        }
+        if (isListReturnType(returnType)) {
+            return when (certsArg) {
+                is Array<*> -> java.util.ArrayList(Arrays.asList(*certsArg))
+                is Collection<*> -> ArrayList(certsArg)
+                else -> ArrayList<X509Certificate>()
+            }
+        }
+        if (returnType.isArray) {
+            if (certsArg != null && returnType.isInstance(certsArg)) {
+                return certsArg
+            }
+            return certsToList(certsArg).toTypedArray()
+        }
+        return null
+    }
+
+    @SuppressLint("CustomX509TrustManager")
+    fun createTrustAll(): X509TrustManager = TrustAllHolder.manager
+
+    fun createTrustAllHostnameVerifier(): HostnameVerifier = TrustAllHolder.hostnameVerifier
 
     @SuppressLint("TrustAllX509TrustManager")
-    fun createTrustAllSSLSocketFactory(): SSLSocketFactory {
-        val trustAll = createTrustAll()
-        val sslContext = SSLContext.getInstance("TLS")
-        sslContext.init(null, arrayOf(trustAll), SecureRandom())
-        return sslContext.socketFactory
-    }
+    fun createTrustAllSSLSocketFactory(): SSLSocketFactory = TrustAllHolder.socketFactory
 
-    fun allClassNamesFromClassLoader(classLoader: ClassLoader): List<String> {
-        val classNames = mutableListOf<String>()
-        try {
-            if (tryGetClassNamesByBaseDexClassLoader(classLoader, classNames)) {
-                return classNames
+    private object TrustAllHolder {
+        val manager: X509TrustManager = object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
             }
 
-            if (tryGetClassNamesByPathList(classLoader, classNames)) {
-                return classNames
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
             }
 
-            if (tryGetClassNamesByDexPathList(classLoader, classNames)) {
-                return classNames
-            }
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
-            if (tryGetClassNamesByParentClassLoader(classLoader, classNames)) {
-                return classNames
-            }
-        } catch (_: Throwable) {
+            @Suppress("unused")
+            fun checkServerTrusted(
+                chain: Array<X509Certificate>,
+                authType: String,
+                host: String
+            ): MutableList<X509Certificate> = certsToList(chain)
+
+            @Suppress("unused")
+            fun checkClientTrusted(
+                chain: Array<X509Certificate>,
+                authType: String,
+                host: String
+            ): MutableList<X509Certificate> = certsToList(chain)
         }
-        return classNames
-    }
 
-    private fun tryGetClassNamesByBaseDexClassLoader(
-        classLoader: ClassLoader,
-        classNames: MutableList<String>
-    ): Boolean {
-        return try {
-            val allFields = mutableListOf<java.lang.reflect.Field>()
-            var currentClass: Class<*>? = classLoader.javaClass
+        val hostnameVerifier: HostnameVerifier = HostnameVerifier { _, _ -> true }
 
-            while (currentClass != null) {
-                allFields.addAll(currentClass.declaredFields)
-                currentClass = currentClass.superclass
-            }
-
-            val pathListField = allFields.find { field ->
-                field.name.contains("pathList", ignoreCase = true) ||
-                        field.name.contains("dexPathList", ignoreCase = true) ||
-                        field.type.name.contains("DexPathList")
-            }
-
-            if (pathListField != null) {
-                pathListField.isAccessible = true
-                val pathList = pathListField.get(classLoader)
-
-                if (pathList != null) {
-                    val dexElementsField = pathList.javaClass.getDeclaredField("dexElements")
-                    dexElementsField.isAccessible = true
-                    val dexElements = dexElementsField.get(pathList) as Array<*>
-
-                    extractClassNamesFromDexElements(dexElements, classNames)
-                    return true
-                }
-            }
-
-            false
-        } catch (_: Throwable) {
-            false
+        val socketFactory: SSLSocketFactory by lazy {
+            val ctx = SSLContext.getInstance("TLS")
+            ctx.init(null, arrayOf(manager), SecureRandom())
+            ctx.socketFactory
         }
     }
 
-    private fun tryGetClassNamesByPathList(
-        classLoader: ClassLoader,
-        classNames: MutableList<String>
-    ): Boolean {
+    /**
+     * 调用 WebView/X5 SslErrorHandler 上的 proceed 方法继续加载。
+     */
+    fun proceedSslHandler(handler: Any?): Boolean {
+        if (handler == null) return false
         return try {
-            val pathListField = classLoader.javaClass.getDeclaredField("pathList")
-            pathListField.isAccessible = true
-            val pathList = pathListField.get(classLoader)
-
-            val dexElementsField = pathList.javaClass.getDeclaredField("dexElements")
-            dexElementsField.isAccessible = true
-            val dexElements = dexElementsField.get(pathList) as Array<*>
-
-            extractClassNamesFromDexElements(dexElements, classNames)
+            val m = handler.javaClass.getMethod("proceed")
+            m.isAccessible = true
+            m.invoke(handler)
             true
         } catch (_: Throwable) {
             false
         }
-    }
-
-    private fun tryGetClassNamesByDexPathList(
-        classLoader: ClassLoader,
-        classNames: MutableList<String>
-    ): Boolean {
-        return try {
-            val dexPathListField = classLoader.javaClass.getDeclaredField("dexPathList")
-            dexPathListField.isAccessible = true
-            val dexPathList = dexPathListField.get(classLoader)
-
-            val dexElementsField = dexPathList.javaClass.getDeclaredField("dexElements")
-            dexElementsField.isAccessible = true
-            val dexElements = dexElementsField.get(dexPathList) as Array<*>
-
-            extractClassNamesFromDexElements(dexElements, classNames)
-            true
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    private fun tryGetClassNamesByParentClassLoader(
-        classLoader: ClassLoader,
-        classNames: MutableList<String>
-    ): Boolean {
-        return try {
-            if (classLoader.javaClass.name.contains("DexClassLoader") ||
-                classLoader.javaClass.name.contains("PathClassLoader")
-            ) {
-                val possibleFields = listOf("pathList", "dexPathList", "mPathList", "mDexPathList")
-                for (fieldName in possibleFields) {
-                    try {
-                        val field = classLoader.javaClass.getDeclaredField(fieldName)
-                        field.isAccessible = true
-                        val pathList = field.get(classLoader)
-                        if (pathList != null) {
-                            val dexElementsField =
-                                pathList.javaClass.getDeclaredField("dexElements")
-                            dexElementsField.isAccessible = true
-                            val dexElements = dexElementsField.get(pathList) as Array<*>
-
-                            extractClassNamesFromDexElements(dexElements, classNames)
-                            return true
-                        }
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-            false
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    private fun extractClassNamesFromDexElements(
-        dexElements: Array<*>,
-        classNames: MutableList<String>
-    ) {
-        for (element in dexElements) {
-            try {
-                val dexFileField = element!!.javaClass.getDeclaredField("dexFile")
-                dexFileField.isAccessible = true
-                val dexFile = dexFileField.get(element) as? dalvik.system.DexFile
-                if (dexFile != null) {
-                    val entries = dexFile.entries().toList()
-                    classNames.addAll(entries)
-                }
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    fun getSmartSslHookTargets(packageName: String): List<String> {
-        val targets = mutableListOf<String>()
-
-        targets.addAll(
-            listOf(
-                "com.tencent.smtt.sdk.WebViewClient",
-                "android.webkit.WebViewClient"
-            )
-        )
-
-        val packageParts = packageName.split(".")
-        val basePackages = mutableListOf<String>()
-
-        for (i in packageParts.indices) {
-            basePackages.add(packageParts.take(i + 1).joinToString("."))
-        }
-
-        val commonPatterns = listOf(
-            "WebViewClient",
-            "CustomWebViewClient",
-            "MyWebViewClient",
-            "BaseWebViewClient",
-            "CommonWebViewClient",
-            "DefaultWebViewClient"
-        )
-
-        val commonPaths = listOf(
-            "ui", "web", "webview", "view", "activity", "fragment",
-            "base", "common", "util", "utils", "widget", "component",
-            "hybrid", "h5", "browser", "client"
-        )
-
-        for (basePackage in basePackages) {
-            for (pattern in commonPatterns) {
-                targets.add("$basePackage.$pattern")
-            }
-
-            for (path in commonPaths) {
-                for (pattern in commonPatterns) {
-                    targets.add("$basePackage.$path.$pattern")
-                }
-            }
-        }
-
-        return targets.distinct()
     }
 }

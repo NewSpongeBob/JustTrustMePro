@@ -18,10 +18,10 @@
             android:value="true" />
         <meta-data
             android:name="xposeddescription"
-            android:value="Kills SSL certificate validation, But Better!" />
+            android:value="SSL certificate and pinning bypass for Android 14+" />
         <meta-data
             android:name="xposedminversion"
-            android:value="30" />
+            android:value="82" />
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposedscope" />

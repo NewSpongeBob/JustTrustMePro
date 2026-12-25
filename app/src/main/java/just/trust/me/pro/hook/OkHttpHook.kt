@@ -1,209 +1,71 @@
 package just.trust.me.pro.hook
 
-import android.annotation.SuppressLint
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
-import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XC_MethodReplacement
+import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
+import just.trust.me.pro.util.LogUtils
+import java.util.Collections
 
+/**
+ * OkHttp 2 / 3 / 4 / 5 pinning 与 hostname 校验绕过。
+ * 支持延迟类加载触发（由 Main 的延迟重试调用 hookClassByName）。
+ */
 class OkHttpHook : BaseHook() {
-    private var certificatePinnerClass: Class<*>? = null
-    private var okHostnameVerifierClass: Class<*>? = null
-    private val searchedClasses = mutableMapOf<String, Boolean>()
-
     override fun initHook(lpparam: LoadPackageParam) {
-        hookOkHttp(lpparam)
-        hookSSLPeerUnverifiedException(lpparam)
-        findAndHookObfuscatedOkHttp(lpparam)
-    }
-
-    private fun hookOkHttp(lpparam: LoadPackageParam) {
-        // Hook OkHttp3
-        tryHook("OkHttp3 CertificatePinner.check") {
-            XposedHelpers.findAndHookMethod(
-                "okhttp3.CertificatePinner",
-                lpparam.classLoader,
-                "check",
-                String::class.java,
-                List::class.java,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        param.result = null
-                    }
-                }
-            )
+        for (cls in PINNER_CLASSES) {
+            findClassOrNull(cls, lpparam.classLoader)?.let { hookCertificatePinner(it) }
         }
-
-        // Hook OkHttp2
-        tryHook("OkHttp2 CertificatePinner.check") {
-            XposedHelpers.findAndHookMethod(
-                "com.squareup.okhttp.CertificatePinner",
-                lpparam.classLoader,
-                "check",
-                String::class.java,
-                List::class.java,
-                object : XC_MethodReplacement() {
-                    override fun replaceHookedMethod(param: MethodHookParam) = true
-                }
-            )
-        }
-
-        // Hook OkHttp3 extended methods
-        tryHook("OkHttp3 CertificatePinner.findMatchingPins") {
-            XposedHelpers.findAndHookMethod(
-                "okhttp3.CertificatePinner",
-                lpparam.classLoader,
-                "findMatchingPins",
-                String::class.java,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        param.args[0] = ""
-                    }
-                }
-            )
-        }
-
-        tryHook("OkHttp3 CertificatePinner.check\$okhttp") {
-            XposedHelpers.findAndHookMethod(
-                "okhttp3.CertificatePinner",
-                lpparam.classLoader,
-                "check\$okhttp",
-                String::class.java,
-                kotlin.jvm.functions.Function0::class.java,
-                XC_MethodReplacement.DO_NOTHING
-            )
+        for (cls in HOSTNAME_VERIFIER_CLASSES) {
+            findClassOrNull(cls, lpparam.classLoader)?.let { hookHostnameVerifier(it) }
         }
     }
 
-    private fun hookSSLPeerUnverifiedException(lpparam: LoadPackageParam) {
-        tryHook("SSLPeerUnverifiedException constructor") {
-            XposedHelpers.findAndHookConstructor(
-                "javax.net.ssl.SSLPeerUnverifiedException",
-                lpparam.classLoader,
-                String::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val reason = param.args[0] as? String
-                        if (reason == "Certificate pinning failure!") {
-                            val trace = Thread.currentThread().stackTrace
-                            trace.forEach { element ->
-                                // Log stack trace for debugging certificate pinning
-                            }
-                        }
-                    }
-                }
-            )
+    fun hookClassByName(className: String, clazz: Class<*>): Boolean {
+        return when (className) {
+            in PINNER_CLASSES -> hookCertificatePinner(clazz)
+            in HOSTNAME_VERIFIER_CLASSES -> hookHostnameVerifier(clazz)
+            else -> false
         }
     }
 
-    @SuppressLint("PrivateApi")
-    private fun findAndHookObfuscatedOkHttp(lpparam: LoadPackageParam) {
-        tryHook("OpenSSLSocketFactoryImpl.createSocket") {
-            val openSslClass =
-                lpparam.classLoader.loadClass("com.android.org.conscrypt.OpenSSLSocketFactoryImpl")
-            XposedBridge.hookAllMethods(
-                openSslClass,
-                "createSocket",
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (certificatePinnerClass == null) {
-                            findOkHttpClasses(Throwable().stackTrace, lpparam.classLoader)
-                        }
-                    }
-                }
-            )
+    private fun hookCertificatePinner(clazz: Class<*>): Boolean {
+        var satisfied = 0
+        for (method in clazz.declaredMethods) {
+            if (method.isSynthetic) continue
+            val replacement = when {
+                method.name == "check" && method.returnType == Void.TYPE -> XC_MethodReplacement.DO_NOTHING
+                method.name == "check" &&
+                    (method.returnType == Boolean::class.javaPrimitiveType || method.returnType == java.lang.Boolean::class.java) ->
+                    XC_MethodReplacement.returnConstant(true)
+                // OkHttp 4/5 internal check 返回 void 直接跳过证书链比对（返回类型不匹配的非 void 重载不碰，避免 null 导致 NPE）
+                method.name == "check\$okhttp" && method.returnType == Void.TYPE -> XC_MethodReplacement.DO_NOTHING
+                method.name == "findMatchingPins" && List::class.java.isAssignableFrom(method.returnType) ->
+                    XC_MethodReplacement.returnConstant(Collections.emptyList<Any>())
+                else -> null
+            } ?: continue
+            if (hookOnce(method, replacement) || HookRegistry.isHooked(method)) satisfied++
         }
+        if (satisfied > 0) LogUtils.info("OkHttp CertificatePinner hooked: ${clazz.name} ($satisfied methods)")
+        return satisfied > 0
     }
 
-    private fun findOkHttpClasses(stackTrace: Array<StackTraceElement>, classLoader: ClassLoader) {
-        val realConnectionClass = findRealConnectionClass(stackTrace, classLoader) ?: return
-
-        // Find Route class
-        val routeClass = findRouteClass(realConnectionClass) ?: return
-
-        // Find Address class
-        val addressClass = findAddressClass(routeClass, classLoader) ?: return
-
-        // Hook Address constructor to replace CertificatePinner
-        hookAddressConstructor(addressClass)
-    }
-
-    private fun findRealConnectionClass(
-        stackTrace: Array<StackTraceElement>,
-        classLoader: ClassLoader
-    ): Class<*>? {
-        return stackTrace
-            .map { it.className }
-            .filter { !searchedClasses.containsKey(it) }
-            .firstNotNullOfOrNull { className ->
-                searchedClasses[className] = true
-                try {
-                    val clazz = classLoader.loadClass(className)
-                    if (isRealConnectionClass(clazz)) clazz else null
-                } catch (e: Throwable) {
-                    null
-                }
+    private fun hookHostnameVerifier(clazz: Class<*>): Boolean {
+        var satisfied = 0
+        for (method in clazz.declaredMethods) {
+            if (method.name == "verify" && !method.isSynthetic && method.returnType == Boolean::class.javaPrimitiveType) {
+                if (hookOnce(method, XC_MethodReplacement.returnConstant(true)) || HookRegistry.isHooked(method)) satisfied++
             }
-    }
-
-    private fun isRealConnectionClass(clazz: Class<*>): Boolean {
-        return clazz.declaredFields.any { field ->
-            field.type == Boolean::class.javaPrimitiveType && field.name == "noNewStreams"
         }
+        return satisfied > 0
     }
 
-    private fun findRouteClass(realConnectionClass: Class<*>): Class<*>? {
-        return realConnectionClass.declaredFields.firstOrNull { field ->
-            field.type.declaredFields.any { it.name == "address" }
-        }?.type
-    }
-
-    private fun findAddressClass(routeClass: Class<*>, classLoader: ClassLoader): Class<*>? {
-        val addressClassName = routeClass.declaredFields
-            .firstOrNull { it.name == "address" }
-            ?.type
-            ?.name
-            ?: return null
-
-        return try {
-            classLoader.loadClass(addressClassName)
-        } catch (e: Throwable) {
-            null
-        }
-    }
-
-    private fun hookAddressConstructor(addressClass: Class<*>) {
-        tryHook("Address constructor") {
-            if (certificatePinnerClass == null) {
-                try {
-                    certificatePinnerClass =
-                        addressClass.declaredFields.firstOrNull { it.name == "certificatePinner" }?.type
-                } catch (_: Throwable) {
-                }
-            }
-            if (certificatePinnerClass == null) {
-                return@tryHook
-            }
-            XposedBridge.hookAllConstructors(
-                addressClass,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val certificatePinnerIndex = param.args.indexOfFirst {
-                            it?.javaClass == certificatePinnerClass
-                        }
-                        if (certificatePinnerIndex != -1) {
-                            // Replace CertificatePinner with default instance
-                            try {
-                                param.args[certificatePinnerIndex] = XposedHelpers.callStaticMethod(
-                                    certificatePinnerClass, "get"
-                                )
-                            } catch (_: Throwable) {
-                            }
-                        }
-                    }
-                }
-            )
-        }
+    companion object {
+        val PINNER_CLASSES = setOf(
+            "okhttp3.CertificatePinner",
+            "com.squareup.okhttp.CertificatePinner"
+        )
+        val HOSTNAME_VERIFIER_CLASSES = setOf(
+            "okhttp3.internal.tls.OkHostnameVerifier",
+            "com.squareup.okhttp.internal.tls.OkHostnameVerifier"
+        )
     }
 }
