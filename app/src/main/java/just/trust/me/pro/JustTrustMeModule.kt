@@ -6,7 +6,9 @@ import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 import just.trust.me.pro.hook.ConscryptHook
+import just.trust.me.pro.hook.CronetHook
 import just.trust.me.pro.hook.DeferredHooks
+import just.trust.me.pro.hook.DynamicPinningHook
 import just.trust.me.pro.hook.Hook
 import just.trust.me.pro.hook.JsseHook
 import just.trust.me.pro.hook.NetworkSecurityHook
@@ -45,14 +47,22 @@ class JustTrustMeModule : IXposedHookLoadPackage {
      * Application 创建后才完整，已加载的类立即 hook，未加载的随重试补齐。
      */
     private fun registerDeferredTargets(classLoader: ClassLoader) {
-        deferredHooks.register(OkHttpHook.TARGET_CLASSES) { name, clazz ->
-            OkHttpHook.hookClassByName(name, clazz)
+        OkHttpHook.TARGET_CLASSES.forEach { className ->
+            registerIfMissing(className, classLoader) { OkHttpHook.hookClassByName(className, it) }
         }
-        deferredHooks.register(ThirdPartyHook.TARGET_CLASSES) { name, clazz ->
-            ThirdPartyHook.hookClassByName(name, clazz)
+        ThirdPartyHook.TARGET_CLASSES.forEach { className ->
+            registerIfMissing(className, classLoader) { ThirdPartyHook.hookClassByName(className, it) }
         }
-        if (Hook.findClassOrNull(WebViewHook.X5_CLIENT_CLASS, classLoader) == null) {
-            deferredHooks.register(WebViewHook.X5_CLIENT_CLASS) { WebViewHook.hookX5Client(it) }
+        CronetHook.TARGET_CLASSES.forEach { className ->
+            registerIfMissing(className, classLoader) { CronetHook.hookClassByName(className, it) }
+        }
+        registerIfMissing(WebViewHook.X5_CLIENT_CLASS, classLoader) { WebViewHook.hookX5Client(it) }
+    }
+
+    /** 仅登记当前尚未加载的类；已加载类已在 install 阶段处理，避免重复 hook 与重复日志。 */
+    private fun registerIfMissing(name: String, classLoader: ClassLoader, hook: (Class<*>) -> Boolean) {
+        if (Hook.findClassOrNull(name, classLoader) == null) {
+            deferredHooks.register(name, hook)
         }
     }
 
@@ -85,6 +95,8 @@ class JustTrustMeModule : IXposedHookLoadPackage {
             WebViewHook,
             NetworkSecurityHook,
             ThirdPartyHook,
+            CronetHook,
+            DynamicPinningHook,
         )
     }
 }

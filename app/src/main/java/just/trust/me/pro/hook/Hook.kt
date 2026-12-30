@@ -8,6 +8,7 @@ import just.trust.me.pro.tls.TrustBypass
 import just.trust.me.pro.util.Logger
 import java.lang.reflect.Member
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 
 /**
  * Xposed hook 基类：统一日志、去重、类查找与证书校验方法的通用替换逻辑。
@@ -26,8 +27,10 @@ abstract class Hook {
 
     /**
      * 按方法名批量 hook 类自身声明的证书信任校验方法，注入 trust-all 结果。
+     * 返回命中（含此前已 hook）的方法数。
      */
-    protected fun hookTrustChecks(clazz: Class<*>, methodNames: Set<String>, tag: String) {
+    protected fun hookTrustChecks(clazz: Class<*>, methodNames: Set<String>, tag: String): Int {
+        var hooked = 0
         val methods = clazz.declaredMethods.filter {
             it.name in methodNames && TrustBypass.isSupportedTrustMethod(it)
         }
@@ -39,11 +42,34 @@ abstract class Hook {
                 }
             })
             if (ok) {
+                hooked++
                 Logger.debug("✓ Hook: $desc")
-            } else if (!isHooked(method)) {
+            } else if (isHooked(method)) {
+                hooked++
+            } else {
                 Logger.debug("✗ Hook failed: $desc")
             }
         }
+        return hooked
+    }
+
+    /**
+     * 将类中所有 verify 方法替换为放行：boolean 返回 true，void 直接跳过。
+     */
+    protected fun hookVerifyMethods(clazz: Class<*>): Int {
+        var hooked = 0
+        for (method in clazz.declaredMethods) {
+            if (method.name != "verify" || method.isSynthetic) continue
+            if (Modifier.isAbstract(method.modifiers) || Modifier.isNative(method.modifiers)) continue
+            val replacement = when (method.returnType) {
+                Boolean::class.javaPrimitiveType,
+                java.lang.Boolean::class.java -> XC_MethodReplacement.returnConstant(true)
+                Void.TYPE -> XC_MethodReplacement.DO_NOTHING
+                else -> null
+            } ?: continue
+            if (hookOnce(method, replacement) || isHooked(method)) hooked++
+        }
+        return hooked
     }
 
     companion object {

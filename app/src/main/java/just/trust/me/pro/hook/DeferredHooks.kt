@@ -27,10 +27,6 @@ internal class DeferredHooks {
         targets[name] = hook
     }
 
-    fun register(names: Collection<String>, hook: (String, Class<*>) -> Boolean) {
-        names.forEach { name -> targets[name] = { clazz -> hook(name, clazz) } }
-    }
-
     fun schedule() {
         if (targets.isEmpty()) return
         hookLoadedTargets()

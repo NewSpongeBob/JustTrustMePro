@@ -4,6 +4,7 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 import just.trust.me.pro.util.Logger
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 
 /**
@@ -16,6 +17,7 @@ object WebViewHook : Hook() {
     const val X5_CLIENT_CLASS = "com.tencent.smtt.sdk.WebViewClient"
     private const val X5_WEBVIEW_CLASS = "com.tencent.smtt.sdk.WebView"
     private const val ENABLE_WEBVIEW_DEBUG = true
+    private val PROCEED_METHODS = listOf("proceed", "continueLoad", "continue", "ignore")
 
     private val hookedClientClasses = HashSet<Class<*>>()
 
@@ -24,6 +26,26 @@ object WebViewHook : Hook() {
         findClassOrNull("android.webkit.WebView", cl)?.let { enableWebViewDebug(it) }
         hookClientClass(findClassOrNull("android.webkit.WebViewClient", cl), "android.webkit.WebView", cl)
         hookClientClass(findClassOrNull(X5_CLIENT_CLASS, cl), X5_WEBVIEW_CLASS, cl)
+        hookSslErrorHandler(cl)
+    }
+
+    /**
+     * 兜底：自定义 WebViewClient 未调用 super.onReceivedSslError 而是直接 cancel() 时，
+     * 将 SslErrorHandler.cancel() 重定向为 proceed()。
+     */
+    private fun hookSslErrorHandler(cl: ClassLoader) {
+        val handlerClass = findClassOrNull("android.webkit.SslErrorHandler", cl) ?: return
+        val cancel = handlerClass.declaredMethods.firstOrNull {
+            it.name == "cancel" && it.parameterTypes.isEmpty() && !it.isSynthetic
+        } ?: return
+        tryHook("SslErrorHandler.cancel") {
+            hookOnce(cancel, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    proceedSslHandler(param.thisObject)
+                    param.result = null
+                }
+            })
+        }
     }
 
     /** 供延迟重试在 X5 类晚加载时调用。 */
@@ -44,7 +66,7 @@ object WebViewHook : Hook() {
         if (!ENABLE_WEBVIEW_DEBUG) return
         tryHook("WebView.setWebContentsDebuggingEnabled") {
             val setter = webViewClass.getMethod("setWebContentsDebuggingEnabled", Boolean::class.javaPrimitiveType)
-            setter.invoke(null, true)
+            enableNow(setter)
             for (method in webViewClass.declaredMethods) {
                 if (method.name == "setWebContentsDebuggingEnabled" && method.parameterTypes.size == 1) {
                     hookOnce(method, object : XC_MethodHook() {
@@ -57,11 +79,22 @@ object WebViewHook : Hook() {
             for (constructor in webViewClass.declaredConstructors) {
                 hookOnce(constructor, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        setter.invoke(null, true)
+                        enableNow(setter)
                     }
                 })
             }
             Logger.info("WebView remote debugging enabled by default")
+        }
+    }
+
+    /** 早期调用可能在 WebView provider 就绪前失败，此时由 WebView 构造完成后的 after hook 重试。 */
+    private fun enableNow(setter: Method): Boolean {
+        return try {
+            setter.invoke(null, true)
+            true
+        } catch (e: Throwable) {
+            Logger.debug("WebView setWebContentsDebuggingEnabled deferred: ${e.cause ?: e}")
+            false
         }
     }
 
@@ -128,16 +161,18 @@ object WebViewHook : Hook() {
         }
     }
 
-    /** 调用 WebView / X5 的 SslErrorHandler.proceed() 继续加载。 */
+    /** 调用 WebView / X5 的 SslErrorHandler.proceed() 继续加载，兼容自定义 handler 的方法名。 */
     private fun proceedSslHandler(handler: Any?): Boolean {
         if (handler == null) return false
-        return try {
-            val method = handler.javaClass.getMethod("proceed")
-            method.isAccessible = true
-            method.invoke(handler)
-            true
-        } catch (_: Throwable) {
-            false
+        for (name in PROCEED_METHODS) {
+            try {
+                val method = handler.javaClass.getMethod(name)
+                method.isAccessible = true
+                method.invoke(handler)
+                return true
+            } catch (_: Throwable) {
+            }
         }
+        return false
     }
 }
