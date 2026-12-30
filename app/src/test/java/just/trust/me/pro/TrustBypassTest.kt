@@ -1,6 +1,6 @@
 package just.trust.me.pro
 
-import just.trust.me.pro.util.SSLUtils
+import just.trust.me.pro.tls.TrustBypass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -10,16 +10,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.cert.X509Certificate
 
-class TrustBypassResultTest {
+class TrustBypassTest {
     @Test
     fun voidReturnIsNull() {
-        val result = SSLUtils.bypassTrustCheckResult(Void.TYPE, arrayOf<X509Certificate>())
+        val result = TrustBypass.bypassResult(Void.TYPE, arrayOf<X509Certificate>())
         assertNull(result)
     }
 
     @Test
     fun listReturnIsListNotArray() {
-        val result = SSLUtils.bypassTrustCheckResult(
+        val result = TrustBypass.bypassResult(
             MutableList::class.java,
             arrayOf<X509Certificate>()
         )
@@ -31,7 +31,7 @@ class TrustBypassResultTest {
     @Test
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     fun javaUtilListMatchesChromiumExpectation() {
-        val result = SSLUtils.bypassTrustCheckResult(
+        val result = TrustBypass.bypassResult(
             java.util.List::class.java,
             arrayOf<X509Certificate>()
         )
@@ -42,7 +42,7 @@ class TrustBypassResultTest {
     @Test
     fun existingCollectionIsCopiedToList() {
         val input = listOf<X509Certificate>()
-        val result = SSLUtils.bypassTrustCheckResult(java.util.List::class.java, input)
+        val result = TrustBypass.bypassResult(java.util.List::class.java, input)
         assertTrue(result is List<*>)
         assertEquals(0, (result as List<*>).size)
     }
@@ -50,7 +50,7 @@ class TrustBypassResultTest {
     @Test
     fun arrayReturnKeepsOriginalChainInstance() {
         val input = arrayOf<X509Certificate>()
-        val result = SSLUtils.bypassTrustCheckResult(input.javaClass, input)
+        val result = TrustBypass.bypassResult(input.javaClass, input)
         assertSame(input, result)
     }
 
@@ -59,35 +59,35 @@ class TrustBypassResultTest {
         // Android 14 Conscrypt 部分内部方法首参非证书链（例如 SSL 上下文/句柄或 socket）
         val chain = arrayOf<X509Certificate>()
         val args = arrayOf<Any?>("TLSv1.3", 12345L, chain)
-        assertSame(chain, SSLUtils.findCertChain(args))
+        assertSame(chain, TrustBypass.findCertChain(args))
     }
 
     @Test
     fun trustMethodFilterSkipsNonChainParamAndBooleanReturn() {
         // getTrustedChainForServer 这类无证书链参数的方法不应被替换为返回空列表
         val noChainParam = TrustManagerImplLike::class.java.getDeclaredMethod("getTrustedChainForServer", String::class.java)
-        assertFalse(SSLUtils.isSupportedTrustMethod(noChainParam))
+        assertFalse(TrustBypass.isSupportedTrustMethod(noChainParam))
 
         val boolReturn = TrustManagerImplLike::class.java.getDeclaredMethod("verifySomething", Array<X509Certificate>::class.java)
-        assertFalse(SSLUtils.isSupportedTrustMethod(boolReturn))
+        assertFalse(TrustBypass.isSupportedTrustMethod(boolReturn))
 
         val okList = TrustManagerImplLike::class.java.getDeclaredMethod("checkServerTrusted", Array<X509Certificate>::class.java, String::class.java)
-        assertTrue(SSLUtils.isSupportedTrustMethod(okList))
+        assertTrue(TrustBypass.isSupportedTrustMethod(okList))
 
         val okVoid = TrustManagerImplLike::class.java.getDeclaredMethod("checkServerTrustedVoid", Array<X509Certificate>::class.java, String::class.java)
-        assertTrue(SSLUtils.isSupportedTrustMethod(okVoid))
-        assertNull(SSLUtils.bypassTrustCheckResult(okVoid.returnType, arrayOf<X509Certificate>()))
+        assertTrue(TrustBypass.isSupportedTrustMethod(okVoid))
+        assertNull(TrustBypass.bypassResult(okVoid.returnType, arrayOf<X509Certificate>()))
     }
 
     @Test
     fun trustMethodFilterAndResultAgreeOnReturnTypes() {
         for (name in listOf("returnIterable", "returnLinkedList")) {
             val m = TrustManagerImplLike::class.java.declaredMethods.first { it.name == name }
-            assertFalse("should reject $name", SSLUtils.isSupportedTrustMethod(m))
+            assertFalse("should reject $name", TrustBypass.isSupportedTrustMethod(m))
         }
         val ok = TrustManagerImplLike::class.java.declaredMethods.first { it.name == "returnList" }
-        assertTrue(SSLUtils.isSupportedTrustMethod(ok))
-        val res = SSLUtils.bypassTrustCheckResult(ok.returnType, arrayOf<X509Certificate>())
+        assertTrue(TrustBypass.isSupportedTrustMethod(ok))
+        val res = TrustBypass.bypassResult(ok.returnType, arrayOf<X509Certificate>())
         assertNotNull(res)
         assertTrue(ok.returnType.isInstance(res))
     }

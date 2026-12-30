@@ -2,7 +2,7 @@ package just.trust.me.pro.util
 
 import android.util.Log
 
-object LogUtils {
+object Logger {
     private const val TAG = "JustTrustMePro"
 
     fun debug(message: String) {
@@ -17,22 +17,16 @@ object LogUtils {
         Log.w(TAG, message)
     }
 
-    fun error(message: String) {
-        Log.e(TAG, message)
-    }
-
     fun hook(name: String, success: Boolean, error: Throwable? = null) {
-        val status = if (success) "✓" else "✗"
         val message = buildString {
-            append("$status Hook: $name")
+            append(if (success) "✓" else "✗")
+            append(" Hook: ")
+            append(name)
             if (!success && error != null) {
-                append(" - Error: ${error.message}")
+                append(" - Error: ")
+                append(error.message)
             }
         }
-        if (success) {
-            debug(message)
-        } else {
-            warn(message)
-        }
+        if (success) debug(message) else warn(message)
     }
 }

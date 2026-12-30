@@ -13,8 +13,6 @@ android {
         targetSdk = 34
         versionCode = 10008
         versionName = "1.0.8"
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
@@ -33,20 +31,12 @@ android {
     kotlinOptions {
         jvmTarget = "1.8"
     }
-
-    useLibrary("org.apache.http.legacy")
 }
 
 dependencies {
-
-    implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.appcompat)
     implementation(libs.material)
-    testImplementation(libs.junit)
-    androidTestImplementation(libs.androidx.junit)
-    androidTestImplementation(libs.androidx.espresso.core)
 
-    implementation(libs.httpcore)
+    testImplementation(libs.junit)
 
     compileOnly(libs.xposed.api)
 }

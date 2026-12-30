@@ -1,104 +1,143 @@
 package just.trust.me.pro.hook
 
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
-import just.trust.me.pro.util.LogUtils
+import just.trust.me.pro.util.Logger
+import java.lang.reflect.Modifier
 
 /**
  * WebView SSL 错误处理 hook（Android 14+ 系统 WebView 与腾讯 X5），并默认开启 WebView 远程调试。
  *
- * 通过 hook WebViewClient 构造函数捕获真实子类（包括类名已混淆的自定义 WebViewClient），
- * 自动覆盖其 onReceivedSslError 重写方法，避免全量 dex 类扫描带来的启动卡顿。
+ * 通过 hook WebViewClient 构造函数与 setWebViewClient 捕获真实子类（含类名混淆的自定义
+ * WebViewClient），动态 hook 其 onReceivedSslError 重写方法，避免全量 dex 类扫描带来的启动卡顿。
  */
-class WebViewHook : BaseHook() {
-    override fun initHook(lpparam: LoadPackageParam) {
+object WebViewHook : Hook() {
+    const val X5_CLIENT_CLASS = "com.tencent.smtt.sdk.WebViewClient"
+    private const val X5_WEBVIEW_CLASS = "com.tencent.smtt.sdk.WebView"
+    private const val ENABLE_WEBVIEW_DEBUG = true
+
+    private val hookedClientClasses = HashSet<Class<*>>()
+
+    override fun install(lpparam: LoadPackageParam) {
         val cl = lpparam.classLoader
         findClassOrNull("android.webkit.WebView", cl)?.let { enableWebViewDebug(it) }
-        hookClientBase(findClassOrNull("android.webkit.WebViewClient", cl), "android.webkit.WebView", cl)
-        hookClientBase(findClassOrNull(X5_CLIENT_CLASS, cl), X5_WEBVIEW_CLASS, cl)
+        hookClientClass(findClassOrNull("android.webkit.WebViewClient", cl), "android.webkit.WebView", cl)
+        hookClientClass(findClassOrNull(X5_CLIENT_CLASS, cl), X5_WEBVIEW_CLASS, cl)
     }
 
-    /** 供 Main 的延迟加载重试在 X5 类晚加载时调用。 */
-    fun hookX5ClientClass(clientBaseClass: Class<*>): Boolean {
+    /** 供延迟重试在 X5 类晚加载时调用。 */
+    fun hookX5Client(clientBaseClass: Class<*>): Boolean {
         val cl = clientBaseClass.classLoader ?: return false
-        enableWebViewDebugIfNeeded(cl)
-        return hookClientBase(clientBaseClass, X5_WEBVIEW_CLASS, cl)
-    }
-
-    private fun enableWebViewDebugIfNeeded(cl: ClassLoader) {
-        if (!ENABLE_WEBVIEW_DEBUG) return
-        findClassOrNull("android.webkit.WebView", cl)?.let { enableWebViewDebug(it) }
+        if (ENABLE_WEBVIEW_DEBUG) {
+            findClassOrNull("android.webkit.WebView", cl)?.let { enableWebViewDebug(it) }
+        }
+        return hookClientClass(clientBaseClass, X5_WEBVIEW_CLASS, cl)
     }
 
     /**
      * 默认开启 WebView 调试（chrome://inspect 可见 webview_devtools_remote_<pid>，即使 App 非 debuggable）。
      * Chromium 在首次创建 WebView 初始化 provider 时可能重置调试开关，因此：
-     * 1) hook setter 强制入参恒为 true；2) 在每个 WebView 实例构造完成后重新断言一次。
+     * 1) hook setter 强制入参恒为 true；2) 每个 WebView 实例构造完成后重新断言一次。
      */
     private fun enableWebViewDebug(webViewClass: Class<*>) {
         if (!ENABLE_WEBVIEW_DEBUG) return
         tryHook("WebView.setWebContentsDebuggingEnabled") {
-            webViewClass.getMethod("setWebContentsDebuggingEnabled", Boolean::class.javaPrimitiveType)
-                .invoke(null, true)
-            for (m in webViewClass.declaredMethods) {
-                if (m.name == "setWebContentsDebuggingEnabled" && m.parameterTypes.size == 1) {
-                    hookOnce(m, object : XC_MethodHook() {
+            val setter = webViewClass.getMethod("setWebContentsDebuggingEnabled", Boolean::class.javaPrimitiveType)
+            setter.invoke(null, true)
+            for (method in webViewClass.declaredMethods) {
+                if (method.name == "setWebContentsDebuggingEnabled" && method.parameterTypes.size == 1) {
+                    hookOnce(method, object : XC_MethodHook() {
                         override fun beforeHookedMethod(param: MethodHookParam) {
                             param.args[0] = true
                         }
                     })
                 }
             }
-            for (ctor in webViewClass.declaredConstructors) {
-                hookOnce(ctor, object : XC_MethodHook() {
+            for (constructor in webViewClass.declaredConstructors) {
+                hookOnce(constructor, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        webViewClass.getMethod("setWebContentsDebuggingEnabled", Boolean::class.javaPrimitiveType)
-                            .invoke(null, true)
+                        setter.invoke(null, true)
                     }
                 })
             }
-            LogUtils.info("WebView remote debugging enabled by default")
+            Logger.info("WebView remote debugging enabled by default")
         }
     }
 
-    private fun hookClientBase(clientBaseClass: Class<*>?, webViewClassName: String, cl: ClassLoader): Boolean {
+    private fun hookClientClass(clientBaseClass: Class<*>?, webViewClassName: String, cl: ClassLoader): Boolean {
         if (clientBaseClass == null) return false
         val baseOk = hookClientClassHierarchy(clientBaseClass)
         tryHook("$clientBaseClass constructors") {
-            // 任何子类实例化（含匿名内部类、混淆名类）时，动态 hook 其重写的 onReceivedSslError
-            for (ctor in clientBaseClass.declaredConstructors) {
-                hookOnce(ctor, object : XC_MethodHook() {
+            // 任意子类实例化（含匿名内部类、混淆名类）时动态 hook 其重写的 onReceivedSslError
+            for (constructor in clientBaseClass.declaredConstructors) {
+                hookOnce(constructor, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
-                        val instance = param.thisObject ?: return
-                        hookClientClassHierarchy(instance.javaClass)
+                        param.thisObject?.let { hookClientClassHierarchy(it.javaClass) }
                     }
                 })
             }
         }
 
-        // 兜底：setWebViewClient 调用后再确认实例所属类已 hook（after 钩子调用原方法无递归风险）
-        // 注意 boot class 的 classLoader 为 null，必须使用 App 的 cl 去查 android.webkit.WebView
+        // 兜底：setWebViewClient 之后确认实例所属类已 hook
+        // boot class 的 classLoader 为 null，必须使用 App 的 cl 查找 android.webkit.WebView
         var setterCount = 0
         findClassOrNull(webViewClassName, cl)?.let { webViewClass ->
             webViewClass.declaredMethods
                 .filter { it.name == "setWebViewClient" && it.parameterTypes.size == 1 }
-                .forEach { m ->
-                    if (hookOnce(m, object : XC_MethodHook() {
-                            override fun afterHookedMethod(param: MethodHookParam) {
-                                param.args.firstOrNull()?.let { instance ->
-                                    hookClientClassHierarchy(instance.javaClass)
-                                }
-                            }
-                        }) || HookRegistry.isHooked(m)) setterCount++
+                .forEach { method ->
+                    val callback = object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            param.args.firstOrNull()?.let { hookClientClassHierarchy(it.javaClass) }
+                        }
+                    }
+                    if (hookOnce(method, callback) || isHooked(method)) setterCount++
                 }
         }
-        LogUtils.info("WebViewClient hook summary ($webViewClassName): baseOk=$baseOk, setWebViewClient=$setterCount")
+        Logger.info("WebViewClient hook summary ($webViewClassName): baseOk=$baseOk, setWebViewClient=$setterCount")
         return baseOk
     }
 
-    companion object {
-        const val X5_CLIENT_CLASS = "com.tencent.smtt.sdk.WebViewClient"
-        private const val X5_WEBVIEW_CLASS = "com.tencent.smtt.sdk.WebView"
-        private const val ENABLE_WEBVIEW_DEBUG = true
+    /**
+     * 对 WebViewClient 实例所在具体类及其父类链中的 onReceivedSslError 做去重 hook，
+     * 覆盖 App 自定义且类名混淆的子类。
+     */
+    private fun hookClientClassHierarchy(clazz: Class<*>): Boolean {
+        synchronized(hookedClientClasses) {
+            if (clazz in hookedClientClasses) return true
+            var current: Class<*>? = clazz
+            var total = 0
+            while (current != null && current.name != "java.lang.Object") {
+                for (method in current.declaredMethods) {
+                    if (method.name != "onReceivedSslError" || method.returnType != Void.TYPE) continue
+                    if (method.parameterTypes.size != 3 || method.parameterTypes[1].simpleName != "SslErrorHandler") continue
+                    if (Modifier.isAbstract(method.modifiers) || method.isSynthetic) continue
+                    val ok = hookOnce(method, object : XC_MethodReplacement() {
+                        override fun replaceHookedMethod(param: MethodHookParam): Any? {
+                            proceedSslHandler(param.args.getOrNull(1))
+                            return null
+                        }
+                    })
+                    if (ok || isHooked(method)) total++
+                }
+                current = current.superclass
+            }
+            hookedClientClasses.add(clazz)
+            Logger.debug("✓ WebViewClient ssl hook (${clazz.name}): $total methods")
+            return total > 0
+        }
+    }
+
+    /** 调用 WebView / X5 的 SslErrorHandler.proceed() 继续加载。 */
+    private fun proceedSslHandler(handler: Any?): Boolean {
+        if (handler == null) return false
+        return try {
+            val method = handler.javaClass.getMethod("proceed")
+            method.isAccessible = true
+            method.invoke(handler)
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 }

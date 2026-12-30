@@ -3,45 +3,53 @@ package just.trust.me.pro.hook
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
-import just.trust.me.pro.util.SSLUtils
+import just.trust.me.pro.tls.TrustAll
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.SSLSocketFactory
 
 /**
- * 常见第三方网络/Hostname 校验库的兜底 hook（支持延迟类加载触发）。
+ * 常见第三方网络库的 hostname / SSL 校验兜底 hook（支持延迟类加载触发）。
  */
-class ThirdPartyHook : BaseHook() {
-    override fun initHook(lpparam: LoadPackageParam) {
+object ThirdPartyHook : Hook() {
+    private const val XUTILS_REQUEST_PARAMS = "org.xutils.http.RequestParams"
+    private const val HTTPCLIENT_ANDROIDLIB_VERIFIER =
+        "ch.boye.httpclientandroidlib.conn.ssl.AbstractVerifier"
+
+    val TARGET_CLASSES: Set<String> = setOf(XUTILS_REQUEST_PARAMS, HTTPCLIENT_ANDROIDLIB_VERIFIER)
+
+    override fun install(lpparam: LoadPackageParam) {
         for (name in TARGET_CLASSES) {
             findClassOrNull(name, lpparam.classLoader)?.let { hookClassByName(name, it) }
         }
     }
 
-    fun hookClassByName(className: String, clazz: Class<*>): Boolean {
-        return when (className) {
-            "org.xutils.http.RequestParams" -> hookXUtils(clazz)
-            "ch.boye.httpclientandroidlib.conn.ssl.AbstractVerifier" -> hookHttpClientAndroidLib(clazz)
-            else -> false
-        }
+    fun hookClassByName(className: String, clazz: Class<*>): Boolean = when (className) {
+        XUTILS_REQUEST_PARAMS -> hookXUtils(clazz)
+        HTTPCLIENT_ANDROIDLIB_VERIFIER -> hookHttpClientAndroidLib(clazz)
+        else -> false
     }
 
     private fun hookXUtils(clazz: Class<*>): Boolean {
         var count = 0
-        for (m in clazz.declaredMethods) {
-            if (m.name == "setSslSocketFactory" && m.parameterTypes.contentEquals(arrayOf(SSLSocketFactory::class.java))) {
-                val ok = hookOnce(m, object : XC_MethodHook() {
+        for (method in clazz.declaredMethods) {
+            if (method.name == "setSslSocketFactory" &&
+                method.parameterTypes.contentEquals(arrayOf(SSLSocketFactory::class.java))
+            ) {
+                val ok = hookOnce(method, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        param.args[0] = SSLUtils.createTrustAllSSLSocketFactory()
+                        param.args[0] = TrustAll.socketFactory
                     }
-                }) || HookRegistry.isHooked(m)
+                }) || isHooked(method)
                 if (ok) count++
             }
-            if (m.name == "setHostnameVerifier" && m.parameterTypes.contentEquals(arrayOf(HostnameVerifier::class.java))) {
-                val ok = hookOnce(m, object : XC_MethodHook() {
+            if (method.name == "setHostnameVerifier" &&
+                method.parameterTypes.contentEquals(arrayOf(HostnameVerifier::class.java))
+            ) {
+                val ok = hookOnce(method, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        param.args[0] = SSLUtils.createTrustAllHostnameVerifier()
+                        param.args[0] = TrustAll.hostnameVerifier
                     }
-                }) || HookRegistry.isHooked(m)
+                }) || isHooked(method)
                 if (ok) count++
             }
         }
@@ -50,18 +58,11 @@ class ThirdPartyHook : BaseHook() {
 
     private fun hookHttpClientAndroidLib(clazz: Class<*>): Boolean {
         var count = 0
-        for (m in clazz.declaredMethods) {
-            if (m.name == "verify" && m.returnType == Void.TYPE) {
-                if (hookOnce(m, XC_MethodReplacement.DO_NOTHING) || HookRegistry.isHooked(m)) count++
+        for (method in clazz.declaredMethods) {
+            if (method.name == "verify" && method.returnType == Void.TYPE) {
+                if (hookOnce(method, XC_MethodReplacement.DO_NOTHING) || isHooked(method)) count++
             }
         }
         return count > 0
-    }
-
-    companion object {
-        val TARGET_CLASSES = setOf(
-            "org.xutils.http.RequestParams",
-            "ch.boye.httpclientandroidlib.conn.ssl.AbstractVerifier"
-        )
     }
 }

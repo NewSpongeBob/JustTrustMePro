@@ -4,24 +4,24 @@ import de.robv.android.xposed.XC_MethodReplacement
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 
 /**
- * android.security.net.config.NetworkSecurityTrustManager（Android 14+ 的 networkSecurityConfig 实现）。
+ * Android 14+ networkSecurityConfig 实现：
+ * android.security.net.config.NetworkSecurityTrustManager。
  */
-class NetworkSecurityHook : BaseHook() {
-    override fun initHook(lpparam: LoadPackageParam) {
-        val clazz = findClassOrNull("android.security.net.config.NetworkSecurityTrustManager", lpparam.classLoader)
-            ?: return
+object NetworkSecurityHook : Hook() {
+    private const val CLASS_NAME = "android.security.net.config.NetworkSecurityTrustManager"
+
+    override fun install(lpparam: LoadPackageParam) {
+        val clazz = findClassOrNull(CLASS_NAME, lpparam.classLoader) ?: return
 
         tryHook("NetworkSecurityTrustManager") {
-            hookTrustMethods(
+            hookTrustChecks(
                 clazz,
                 setOf("checkServerTrusted", "checkClientTrusted"),
                 "NetworkSecurityTrustManager"
             )
             clazz.declaredMethods
                 .filter { it.name == "checkPins" && it.returnType == Void.TYPE }
-                .forEach { method ->
-                    hookOnce(method, XC_MethodReplacement.DO_NOTHING)
-                }
+                .forEach { method -> hookOnce(method, XC_MethodReplacement.DO_NOTHING) }
         }
     }
 }
