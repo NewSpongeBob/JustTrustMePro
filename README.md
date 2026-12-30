@@ -23,6 +23,7 @@
 - OkHttp 2/3/4/5 `CertificatePinner`（`check`、`check$okhttp`、`findMatchingPins`）
 - `OkHostnameVerifier`（v2/v3 两个包名）
 - `OkHttpClient$Builder.hostnameVerifier`、单参/双参 `sslSocketFactory`，以及 OkHttp 2 的 `setHostnameVerifier` / `setSslSocketFactory`
+- 混淆/重定位 OkHttp：TLS 建连时从调用栈沿字段类型图主动发现 `CertificatePinner`（按 JVM 签名形态识别，不依赖类名/字段名/方法名），命中后直接放行 `check` 与 `findMatchingPins`，不等第一次请求失败
 
 ### WebView 与 X5
 
@@ -51,7 +52,7 @@
 
 - **原生 TLS 栈**：NDK 中的 BoringSSL/OpenSSL、Flutter（`ssl_verify_peer_cert`）、React Native、原生 TrustKit、Cronet 原生/QUIC 校验；Cronet Builder hook 只移除 Java 层配置的 pin
 - **自定义握手后校验**：App 从 `SSLSession.getPeerCertificates()` 取证书自行比对 SPKI/哈希并抛出自定义异常（非 `SSLPeerUnverifiedException`），无法通用绕过
-- **混淆/重定位的 pinner 类**：R8 重命名后的 OkHttp 类无法按标准类名命中；动态兜底只在第一次异常后生效，且只 hook 直接调用方里返回 void/boolean 的方法，首次请求仍可能失败
+- **常规校验静态覆盖不到的自定义 pinner**：App 自写的非 OkHttp 校验逻辑、被 R8 完全内联的 pinner 无法预先按形态定位；动态兜底只在第一次异常后生效，且只 hook 直接调用方里返回 void/boolean 的方法，此类场景首次请求仍可能失败
 - **App 环境对抗**：不绕过 root/VPN/代理/Frida/调试检测，不处理无视系统代理或走 QUIC/HTTP3 的流量
 - **系统进程**：有意跳过 `android` 包（`system_server`）
 - **无运行时 UI/开关**：作用域内 App 的所有 hook 常开，没有单 hook 开关或应用内日志查看器；WebView 远程调试无条件开启
@@ -91,11 +92,11 @@ APK 输出路径：`app/build/outputs/apk/debug/`
 
 - 设备：Samsung SM-S9210，Android 15（SDK 35），user 0
 - 目标：配置了作用域的第三方 App（不具名）
-- 结果：JSSE、Conscrypt、NetworkSecurityTrustManager、OkHttp、WebView、Cronet Builder 与第三方校验 hook 均安装成功；未在设备安装 CA 的情况下，本地 MITM 代理成功解密了该 App 的多路 HTTPS 请求（46 条 `CONNECT` 隧道）
+- 结果：JSSE、Conscrypt、NetworkSecurityTrustManager、OkHttp、WebView、Cronet Builder 与第三方校验 hook 均安装成功；未在设备安装 CA 的情况下，本地 MITM 代理成功解密了该 App 的多路 HTTPS 请求（46 条 `CONNECT` 隧道）；其被 R8 混淆的 OkHttp `CertificatePinner` 也已通过签名形态主动识别并放行
 
 ## 后续路线
 
-1. **混淆 pinner 主动发现**：通过 dex/调用栈扫描定位被重定位的 OkHttp 与自定义 `CertificatePinner`，避免首次请求失败
+1. **更强的混淆/内联识别**：已通过 TLS 握手调用栈的字段类型图主动发现混淆 `CertificatePinner`；后续可加 dex 静态扫描，覆盖被 R8 完全内联的情况
 2. **补全第三方覆盖**：Certificate Transparency 拦截器、企业 SDK 的 pinning 封装，以及更多 Cordova/WebView 桥接检查
 3. **配置与可观测性**：单 hook 开关、可关闭默认 WebView 调试、更完整的 hook 日志、可选设置界面
 4. **Android 16/17 验证**：覆盖 Android 14–17 的真机回归矩阵，跟进方法签名变化（如 Android 17 的 `TrustManagerImpl.getTrustedChainForServer`），评估双入口支持 libxposed API 102

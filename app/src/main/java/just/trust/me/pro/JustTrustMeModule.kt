@@ -13,6 +13,7 @@ import just.trust.me.pro.hook.Hook
 import just.trust.me.pro.hook.JsseHook
 import just.trust.me.pro.hook.NetworkSecurityHook
 import just.trust.me.pro.hook.OkHttpHook
+import just.trust.me.pro.hook.ObfuscatedOkHttpHook
 import just.trust.me.pro.hook.ThirdPartyHook
 import just.trust.me.pro.hook.WebViewHook
 import just.trust.me.pro.util.Logger
@@ -92,6 +93,7 @@ class JustTrustMeModule : IXposedHookLoadPackage {
             JsseHook,
             ConscryptHook,
             OkHttpHook,
+            ObfuscatedOkHttpHook,
             WebViewHook,
             NetworkSecurityHook,
             ThirdPartyHook,
